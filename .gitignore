@@ -1,0 +1,23 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+test-results/
+out.txt
+.DS_Store
+
+models.txt
+log-*.txt
+yolo*.pt
+detr*.pth
+results.txt
+results.csv
+results.backup.*.txt
+results.backup.*.csv
