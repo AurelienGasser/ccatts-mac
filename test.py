@@ -5,25 +5,39 @@ from pathlib import Path
 import tempfile
 from ultralytics import YOLO
 import argparse
+from PIL import Image
+from rfdetr import RFDETRMedium
+import numpy as np
+import yaml
+
 
 SPLIT = "test"
 remapped_data_folder = None
 
 
-def test_model(data_yaml: str, model_path: str, device: str = "mps"):
+def test_model(data_yaml: str, model_path: str, device: str = "mps", conf: float = 0.001):
     """
-    Test a YOLO model on a dataset.
+    Test a YOLO or DETR model on a dataset.
 
     Args:
         model_path: Path to the model weights file
         data_yaml: Path to the dataset YAML file
         device: Device to run on ('mps', 'cuda', 'cpu')
+        conf: Confidence threshold (default: 0.001)
 
     Returns:
         Validation results object from YOLO
     """
 
-    model = YOLO(model_path, verbose=False)
+    if "detr" in model_path.lower():
+        # RF-DETR model
+        print("Using RF-DETR model")
+        model = RFDETRMedium()
+        return validate_rfdetr(model, data_yaml, conf_threshold=conf, split=SPLIT)
+    else:
+        # Default to YOLO
+        model = YOLO(model_path, verbose=False)
+
     # conf?
     # augment?
     # agnostic_nms?
@@ -34,7 +48,7 @@ def test_model(data_yaml: str, model_path: str, device: str = "mps"):
         "data": data_yaml,
         "verbose": False,
         "device": device,
-        "conf": 0.25,
+        "conf": conf,
         # "save_json": True,
         # "save_txt": True,
         # "save_conf": True,
@@ -92,12 +106,296 @@ def remap_annotations(original_dataset_dir: str) -> str:
     return remapped_data_folder
 
 
+def calculate_iou(box1, box2):
+    """
+    Calculate IoU between two boxes in xyxy format.
+
+    Args:
+        box1: [x1, y1, x2, y2]
+        box2: [x1, y1, x2, y2]
+
+    Returns:
+        IoU value
+    """
+    x1_inter = max(box1[0], box2[0])
+    y1_inter = max(box1[1], box2[1])
+    x2_inter = min(box1[2], box2[2])
+    y2_inter = min(box1[3], box2[3])
+
+    if x2_inter < x1_inter or y2_inter < y1_inter:
+        return 0.0
+
+    inter_area = (x2_inter - x1_inter) * (y2_inter - y1_inter)
+    box1_area = (box1[2] - box1[0]) * (box1[3] - box1[1])
+    box2_area = (box2[2] - box2[0]) * (box2[3] - box2[1])
+    union_area = box1_area + box2_area - inter_area
+
+    return inter_area / union_area if union_area > 0 else 0.0
+
+
+def yolo_to_xyxy(yolo_box, img_width, img_height):
+    """
+    Convert YOLO format (x_center, y_center, width, height) normalized to xyxy format.
+
+    Args:
+        yolo_box: [x_center, y_center, width, height] all normalized (0-1)
+        img_width: Image width in pixels
+        img_height: Image height in pixels
+
+    Returns:
+        [x1, y1, x2, y2] in pixel coordinates
+    """
+    x_center, y_center, width, height = yolo_box
+    x_center *= img_width
+    y_center *= img_height
+    width *= img_width
+    height *= img_height
+
+    x1 = x_center - width / 2
+    y1 = y_center - height / 2
+    x2 = x_center + width / 2
+    y2 = y_center + height / 2
+
+    return [x1, y1, x2, y2]
+
+
+def load_yolo_annotations(label_path, img_width, img_height):
+    """
+    Load YOLO format annotations from a label file.
+
+    Args:
+        label_path: Path to YOLO format label file
+        img_width: Image width in pixels
+        img_height: Image height in pixels
+
+    Returns:
+        List of (class_id, box_xyxy) tuples
+    """
+    annotations = []
+    if not os.path.exists(label_path):
+        return annotations
+
+    with open(label_path, 'r') as f:
+        for line in f:
+            parts = line.strip().split()
+            if len(parts) >= 5:
+                class_id = int(parts[0])
+                yolo_box = [float(x) for x in parts[1:5]]
+                box_xyxy = yolo_to_xyxy(yolo_box, img_width, img_height)
+                annotations.append((class_id, box_xyxy))
+
+    return annotations
+
+
+def calculate_metrics_from_matches(all_predictions, all_ground_truths, iou_thresholds):
+    """
+    Calculate precision, recall, and mAP from prediction and ground truth matches.
+
+    Args:
+        all_predictions: List of (confidence, class_id, matched) for all predictions
+        all_ground_truths: Total number of ground truth boxes
+        iou_thresholds: List of IoU thresholds to evaluate
+
+    Returns:
+        Dict with precision, recall, mAP50, and mAP50-95
+    """
+    if len(all_predictions) == 0:
+        return {
+            'metrics/precision(B)': 0.0,
+            'metrics/recall(B)': 0.0,
+            'metrics/mAP50(B)': 0.0,
+            'metrics/mAP50-95(B)': 0.0,
+        }
+
+    # Sort predictions by confidence (descending)
+    all_predictions.sort(key=lambda x: x[0], reverse=True)
+
+    # Calculate precision and recall at each threshold
+    aps = []
+
+    for iou_thresh in iou_thresholds:
+        true_positives = 0
+        false_positives = 0
+
+        precisions = []
+        recalls = []
+
+        for conf, class_id, matches in all_predictions:
+            matched_at_thresh = matches.get(iou_thresh, False)
+
+            if matched_at_thresh:
+                true_positives += 1
+            else:
+                false_positives += 1
+
+            precision = true_positives / (true_positives + false_positives) if (true_positives + false_positives) > 0 else 0
+            recall = true_positives / all_ground_truths if all_ground_truths > 0 else 0
+
+            precisions.append(precision)
+            recalls.append(recall)
+
+        # Calculate AP using 11-point interpolation (simplified)
+        ap = 0.0
+        if len(recalls) > 0:
+            # Use trapezoidal rule for area under PR curve
+            recall_levels = np.linspace(0, 1, 11)
+            interpolated_precisions = []
+
+            for r_level in recall_levels:
+                # Find maximum precision at recall >= r_level
+                max_prec = 0.0
+                for i, r in enumerate(recalls):
+                    if r >= r_level:
+                        max_prec = max(max_prec, precisions[i])
+                interpolated_precisions.append(max_prec)
+
+            ap = np.mean(interpolated_precisions)
+
+        aps.append(ap)
+
+    # Get final precision and recall
+    final_tp = sum(1 for _, _, matches in all_predictions if matches.get(0.5, False))
+    final_precision = final_tp / len(all_predictions) if len(all_predictions) > 0 else 0
+    final_recall = final_tp / all_ground_truths if all_ground_truths > 0 else 0
+
+    # mAP50 is AP at IoU=0.5
+    map50 = aps[0] if len(aps) > 0 else 0.0
+
+    # mAP50-95 is average of APs from IoU=0.5 to 0.95
+    map50_95 = np.mean(aps) if len(aps) > 0 else 0.0
+
+    return {
+        'metrics/precision(B)': final_precision,
+        'metrics/recall(B)': final_recall,
+        'metrics/mAP50(B)': map50,
+        'metrics/mAP50-95(B)': map50_95,
+    }
+
+
+def validate_rfdetr(model, data_yaml: str, conf_threshold: float = 0.001, split: str = "test"):
+    """
+    Validate RF-DETR model on a dataset in YOLO format.
+
+    Args:
+        model: RF-DETR model instance
+        data_yaml: Path to dataset YAML file
+        conf_threshold: Confidence threshold for predictions
+        split: Dataset split to validate on ('test', 'val', etc.)
+
+    Returns:
+        Object with results_dict containing metrics
+    """
+    # Load dataset configuration
+    with open(data_yaml, 'r') as f:
+        data_config = yaml.safe_load(f)
+
+    # Get dataset root directory
+    dataset_root = Path(data_yaml).parent
+
+    # Get image directory path
+    if split in data_config:
+        images_dir = dataset_root / data_config[split].replace("../", "")
+    else:
+        images_dir = dataset_root / split / "images"
+
+    labels_dir = images_dir.parent / "labels"
+
+    print(f"Validating on images in: {images_dir}")
+    print(f"Using labels from: {labels_dir}")
+
+    # Get all image files
+    image_files = []
+    for ext in ['*.jpg', '*.jpeg', '*.png', '*.bmp']:
+        image_files.extend(list(images_dir.glob(ext)))
+
+    if len(image_files) == 0:
+        print(f"Warning: No images found in {images_dir}")
+        return type('obj', (object,), {
+            'results_dict': {
+                'metrics/precision(B)': 0.0,
+                'metrics/recall(B)': 0.0,
+                'metrics/mAP50(B)': 0.0,
+                'metrics/mAP50-95(B)': 0.0,
+            }
+        })()
+
+    print(f"Found {len(image_files)} images")
+
+    # IoU thresholds for mAP calculation (0.5 to 0.95 in steps of 0.05)
+    iou_thresholds = [0.5 + 0.05 * i for i in range(10)]
+
+    all_predictions = []  # (confidence, class_id, {iou_thresh: matched})
+    total_ground_truths = 0
+
+    # Process each image
+    for img_idx, img_path in enumerate(image_files):
+        if (img_idx + 1) % 50 == 0:
+            print(f"Processing image {img_idx + 1}/{len(image_files)}")
+
+        # Load image
+        image = Image.open(img_path).convert('RGB')
+        img_width, img_height = image.size
+
+        # Load ground truth annotations
+        label_path = labels_dir / (img_path.stem + '.txt')
+        gt_annotations = load_yolo_annotations(label_path, img_width, img_height)
+        total_ground_truths += len(gt_annotations)
+
+        # Run inference
+        detections = model.predict(image, threshold=conf_threshold)
+
+        # Convert detections to list of (confidence, class_id, box_xyxy)
+        predictions = []
+        if detections is not None and len(detections) > 0:
+            for i in range(len(detections)):
+                box = detections.xyxy[i]
+                class_id = int(detections.class_id[i])
+                confidence = float(detections.confidence[i]) if hasattr(detections, 'confidence') else 1.0
+                predictions.append((confidence, class_id, box.tolist()))
+
+        # Match predictions to ground truths at different IoU thresholds
+        for pred_conf, pred_class, pred_box in predictions:
+            matches = {}
+
+            for iou_thresh in iou_thresholds:
+                matched = False
+                best_iou = 0.0
+
+                for gt_class, gt_box in gt_annotations:
+                    # Only match if classes are the same
+                    if pred_class == gt_class:
+                        iou = calculate_iou(pred_box, gt_box)
+                        if iou >= iou_thresh and iou > best_iou:
+                            matched = True
+                            best_iou = iou
+
+                matches[iou_thresh] = matched
+
+            all_predictions.append((pred_conf, pred_class, matches))
+
+    # Calculate metrics
+    metrics = calculate_metrics_from_matches(all_predictions, total_ground_truths, iou_thresholds)
+
+    print(f"\nValidation complete:")
+    print(f"  Total predictions: {len(all_predictions)}")
+    print(f"  Total ground truths: {total_ground_truths}")
+    print(f"  Precision: {metrics['metrics/precision(B)']:.4f}")
+    print(f"  Recall: {metrics['metrics/recall(B)']:.4f}")
+    print(f"  mAP50: {metrics['metrics/mAP50(B)']:.4f}")
+    print(f"  mAP50-95: {metrics['metrics/mAP50-95(B)']:.4f}")
+
+    # Return results in YOLO format
+    return type('obj', (object,), {'results_dict': metrics})()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Test performance of model on dataset")
     parser.add_argument("model_path", type=str)
     parser.add_argument("data_yaml", type=str)
+    parser.add_argument("--conf", type=float, default=0.001, help="Confidence threshold (default: 0.25)")
 
     args = parser.parse_args()
 
-    val = test_model(args.data_yaml, args.model_path)
+    print(f"Testing with confidence threshold: {args.conf}")
+    val = test_model(args.data_yaml, args.model_path, conf=args.conf)
     print(val.results_dict)

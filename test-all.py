@@ -17,9 +17,9 @@ from typing import List, Tuple, Dict, Any
 from test import test_model
 
 
-def run_test(data_yaml: str, model_path: str) -> Tuple[str, Dict[str, Any]]:
+def run_test(data_yaml: str, model_path: str, conf: float) -> Tuple[str, Dict[str, Any]]:
     try:
-        val_results = test_model(data_yaml, model_path)
+        val_results = test_model(data_yaml, model_path, conf=conf)
         results = {
             'precision': val_results.results_dict.get('metrics/precision(B)', 'N/A'),
             'recall': val_results.results_dict.get('metrics/recall(B)', 'N/A'),
@@ -51,13 +51,14 @@ def read_models_from_file(filepath: str) -> List[str]:
     return models
 
 
-def format_table(results: List[Tuple[str, Dict[str, Any]]], data_yaml: str = None) -> List[str]:
+def format_table(results: List[Tuple[str, Dict[str, Any]]], data_yaml: str, conf: float) -> List[str]:
     """
     Format results as a table.
 
     Args:
         results: List of (model_path, results_dict) tuples
-        data_yaml: Optional path to the data YAML file used for testing
+        data_yaml: Path to the data YAML file used for testing
+        conf: Confidence threshold used for testing
 
     Returns:
         List of strings representing the formatted table lines
@@ -67,10 +68,10 @@ def format_table(results: List[Tuple[str, Dict[str, Any]]], data_yaml: str = Non
 
     lines = []
 
-    # Add data_yaml info at the top if provided
-    if data_yaml:
-        lines.append(f"Data YAML: {data_yaml}")
-        lines.append("")
+    # Add data_yaml and confidence info at the top if provided
+    lines.append(f"Data YAML: {data_yaml}")
+    lines.append(f"Confidence: {conf}")
+    lines.append("")
 
     # Calculate column widths
     max_model_width = max(len(model) for model, _ in results)
@@ -107,15 +108,16 @@ def format_table(results: List[Tuple[str, Dict[str, Any]]], data_yaml: str = Non
     return lines
 
 
-def print_table(results: List[Tuple[str, Dict[str, Any]]], data_yaml: str = None):
+def print_table(results: List[Tuple[str, Dict[str, Any]]], data_yaml: str, conf: float):
     """
     Print results in a formatted table.
 
     Args:
         results: List of (model_path, results_dict) tuples
-        data_yaml: Optional path to the data YAML file used for testing
+        data_yaml: Path to the data YAML file used for testing
+        conf: Confidence threshold used for testing
     """
-    lines = format_table(results, data_yaml)
+    lines = format_table(results, data_yaml, conf)
     for line in lines:
         print(line)
 
@@ -135,7 +137,7 @@ def backup_file(filepath: str):
         print(f"Backed up {filepath} to {backup_path.name}")
 
 
-def write_csv(results: List[Tuple[str, Dict[str, Any]]], filepath: str, data_yaml: str):
+def write_csv(results: List[Tuple[str, Dict[str, Any]]], filepath: str, data_yaml: str, conf: float):
     """
     Write results to a CSV file.
 
@@ -143,12 +145,13 @@ def write_csv(results: List[Tuple[str, Dict[str, Any]]], filepath: str, data_yam
         results: List of (model_path, results_dict) tuples
         filepath: Path to the output CSV file
         data_yaml: Path to the data YAML file used for testing
+        conf: Confidence threshold used for testing
     """
     with open(filepath, 'w', newline='') as f:
         writer = csv.writer(f)
 
         # Write column headers
-        writer.writerow([f'Model (data = {data_yaml})', 'Precision', 'Recall', 'mAP50', 'mAP50-95', 'Error'])
+        writer.writerow([f'Model (data = {data_yaml}, conf = {conf})', 'Precision', 'Recall', 'mAP50', 'mAP50-95', 'Error'])
 
         # Write results
         for model, result in results:
@@ -171,6 +174,10 @@ def main():
         "-d", "--data-yaml",
         help="Path to the data YAML file"
     )
+    parser.add_argument(
+        "--conf", type=float, default=0.001,
+        help="Confidence threshold (default: 0.001)"
+    )
 
     args = parser.parse_args()
 
@@ -189,12 +196,12 @@ def main():
         sys.exit(1)
 
     # Test each model and collect results
-    print(f"Testing {len(models)} models...\n")
+    print(f"Testing {len(models)} models with confidence threshold: {args.conf}\n")
     results = []
 
     for i, model in enumerate(models, 1):
         print(f"[{i}/{len(models)}] Testing: {model}")
-        model_path, result = run_test(args.data_yaml, model)
+        model_path, result = run_test(args.data_yaml, model, args.conf)
         if 'error' in result:
             print(f"Error testing model '{model}': {result['error']}", file=sys.stderr)
             exit(1)
@@ -206,7 +213,7 @@ def main():
     print("\n" + "=" * 80)
     print("RESULTS")
     print("=" * 80 + "\n")
-    print_table(results, args.data_yaml)
+    print_table(results, args.data_yaml, args.conf)
 
     # Backup old results files if they exist
     backup_file('results.txt')
@@ -214,11 +221,11 @@ def main():
 
     # Write results to files
     with open('results.txt', 'w') as f:
-        table_lines = format_table(results, args.data_yaml)
+        table_lines = format_table(results, args.data_yaml, args.conf)
         for line in table_lines:
             f.write(line + "\n")
 
-    write_csv(results, 'results.csv', args.data_yaml)
+    write_csv(results, 'results.csv', args.data_yaml, args.conf)
 
     print("\nResults written to results.txt and results.csv")
 
