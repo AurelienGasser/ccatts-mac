@@ -6,7 +6,7 @@ import tempfile
 from ultralytics import YOLO
 import argparse
 from PIL import Image
-from rfdetr import RFDETRMedium
+from rfdetr import RFDETRMedium, RFDETRNano, RFDETRSmall
 import numpy as np
 import yaml
 
@@ -15,7 +15,9 @@ SPLIT = "test"
 remapped_data_folder = None
 
 
-def test_model(data_yaml: str, model_path: str, device: str = "mps", conf: float = 0.001):
+def test_model(
+    data_yaml: str, model_path: str, device: str = "mps", conf: float = 0.001
+):
     """
     Test a YOLO or DETR model on a dataset.
 
@@ -161,7 +163,7 @@ def load_yolo_annotations(label_path, img_width, img_height):
     if not os.path.exists(label_path):
         return annotations
 
-    with open(label_path, 'r') as f:
+    with open(label_path, "r") as f:
         for line in f:
             parts = line.strip().split()
             if len(parts) >= 5:
@@ -187,10 +189,10 @@ def calculate_metrics_from_matches(all_predictions, all_ground_truths, iou_thres
     """
     if len(all_predictions) == 0:
         return {
-            'metrics/precision(B)': 0.0,
-            'metrics/recall(B)': 0.0,
-            'metrics/mAP50(B)': 0.0,
-            'metrics/mAP50-95(B)': 0.0,
+            "metrics/precision(B)": 0.0,
+            "metrics/recall(B)": 0.0,
+            "metrics/mAP50(B)": 0.0,
+            "metrics/mAP50-95(B)": 0.0,
         }
 
     # Sort predictions by confidence (descending)
@@ -214,7 +216,11 @@ def calculate_metrics_from_matches(all_predictions, all_ground_truths, iou_thres
             else:
                 false_positives += 1
 
-            precision = true_positives / (true_positives + false_positives) if (true_positives + false_positives) > 0 else 0
+            precision = (
+                true_positives / (true_positives + false_positives)
+                if (true_positives + false_positives) > 0
+                else 0
+            )
             recall = true_positives / all_ground_truths if all_ground_truths > 0 else 0
 
             precisions.append(precision)
@@ -241,6 +247,9 @@ def calculate_metrics_from_matches(all_predictions, all_ground_truths, iou_thres
 
     # Get final precision and recall
     final_tp = sum(1 for _, _, matches in all_predictions if matches.get(0.5, False))
+    print("final_tp:", final_tp)
+    print("all_predictions:", len(all_predictions))
+    print("all_ground_truths:", all_ground_truths)
     final_precision = final_tp / len(all_predictions) if len(all_predictions) > 0 else 0
     final_recall = final_tp / all_ground_truths if all_ground_truths > 0 else 0
 
@@ -251,20 +260,62 @@ def calculate_metrics_from_matches(all_predictions, all_ground_truths, iou_thres
     map50_95 = np.mean(aps) if len(aps) > 0 else 0.0
 
     return {
-        'metrics/precision(B)': final_precision,
-        'metrics/recall(B)': final_recall,
-        'metrics/mAP50(B)': map50,
-        'metrics/mAP50-95(B)': map50_95,
+        "metrics/precision(B)": final_precision,
+        "metrics/recall(B)": final_recall,
+        "metrics/mAP50(B)": map50,
+        "metrics/mAP50-95(B)": map50_95,
     }
+
+
+def predict_image(model, image_path: str, conf_threshold: float = 0.5):
+    """
+    Run prediction on a single image using RF-DETR model.
+
+    Args:
+        model: RF-DETR model instance (e.g., RFDETRMedium())
+        image_path: Path to the image file
+        conf_threshold: Confidence threshold for detections (default: 0.5)
+
+    Returns:
+        List of detections, where each detection is a tuple of:
+        (confidence, class_id, box_xyxy)
+        box_xyxy is [x1, y1, x2, y2] in pixel coordinates
+    """
+    # Load image
+    image = Image.open(image_path).convert("RGB")
+
+    # Run inference
+    detections = model.predict(image, threshold=conf_threshold)
+
+    # Convert detections to list of (confidence, class_id, box_xyxy)
+    predictions = []
+    if detections is not None and len(detections) > 0:
+        for i in range(len(detections)):
+            box = detections.xyxy[i]
+            class_id = int(detections.class_id[i])
+            confidence = (
+                float(detections.confidence[i])
+                if hasattr(detections, "confidence")
+                else 1.0
+            )
+            predictions.append((confidence, class_id, box.tolist()))
+
+    return predictions
 
 
 def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = "test"):
     if model_path == "rf-detr-m":
         model = RFDETRMedium()
+    elif model_path == "rf-detr-s":
+        model = RFDETRSmall()
+    elif model_path == "rf-detr-n":
+        model = RFDETRNano()
     else:
         raise Exception(f"Unsupported RF-DETR model: {model_path}")
 
-    with open(data_yaml, 'r') as f:
+    model.optimize_for_inference()
+
+    with open(data_yaml, "r") as f:
         data_config = yaml.safe_load(f)
 
     # Get dataset root directory
@@ -280,19 +331,23 @@ def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = 
 
     # Get all image files
     image_files = []
-    for ext in ['*.jpg', '*.jpeg', '*.png', '*.bmp']:
+    for ext in ["*.jpg", "*.jpeg", "*.png", "*.bmp"]:
         image_files.extend(list(images_dir.glob(ext)))
 
     if len(image_files) == 0:
         print(f"Warning: No images found in {images_dir}")
-        return type('obj', (object,), {
-            'results_dict': {
-                'metrics/precision(B)': 0.0,
-                'metrics/recall(B)': 0.0,
-                'metrics/mAP50(B)': 0.0,
-                'metrics/mAP50-95(B)': 0.0,
-            }
-        })()
+        return type(
+            "obj",
+            (object,),
+            {
+                "results_dict": {
+                    "metrics/precision(B)": 0.0,
+                    "metrics/recall(B)": 0.0,
+                    "metrics/mAP50(B)": 0.0,
+                    "metrics/mAP50-95(B)": 0.0,
+                }
+            },
+        )()
 
     # IoU thresholds for mAP calculation (0.5 to 0.95 in steps of 0.05)
     iou_thresholds = [0.5 + 0.05 * i for i in range(10)]
@@ -305,26 +360,17 @@ def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = 
         if (img_idx + 1) % 50 == 0:
             print(f"Processing image {img_idx + 1}/{len(image_files)}")
 
-        # Load image
-        image = Image.open(img_path).convert('RGB')
+        # Load image to get dimensions
+        image = Image.open(img_path).convert("RGB")
         img_width, img_height = image.size
 
         # Load ground truth annotations
-        label_path = labels_dir / (img_path.stem + '.txt')
+        label_path = labels_dir / (img_path.stem + ".txt")
         gt_annotations = load_yolo_annotations(label_path, img_width, img_height)
         total_ground_truths += len(gt_annotations)
 
-        # Run inference
-        detections = model.predict(image, threshold=conf_threshold)
-
-        # Convert detections to list of (confidence, class_id, box_xyxy)
-        predictions = []
-        if detections is not None and len(detections) > 0:
-            for i in range(len(detections)):
-                box = detections.xyxy[i]
-                class_id = int(detections.class_id[i])
-                confidence = float(detections.confidence[i]) if hasattr(detections, 'confidence') else 1.0
-                predictions.append((confidence, class_id, box.tolist()))
+        # Run inference using predict_image
+        predictions = predict_image(model, img_path, conf_threshold)
 
         # Match predictions to ground truths at different IoU thresholds
         for pred_conf, pred_class, pred_box in predictions:
@@ -336,18 +382,21 @@ def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = 
 
                 for gt_class, gt_box in gt_annotations:
                     # Only match if classes are the same
-                    if pred_class == gt_class:
+                    if class_match(gt_class, pred_class):
                         iou = calculate_iou(pred_box, gt_box)
                         if iou >= iou_thresh and iou > best_iou:
                             matched = True
                             best_iou = iou
 
                 matches[iou_thresh] = matched
-
+            if matches.get(0.5, False):
+                print((pred_conf, pred_class, matches))
             all_predictions.append((pred_conf, pred_class, matches))
 
     # Calculate metrics
-    metrics = calculate_metrics_from_matches(all_predictions, total_ground_truths, iou_thresholds)
+    metrics = calculate_metrics_from_matches(
+        all_predictions, total_ground_truths, iou_thresholds
+    )
 
     print("\nValidation complete:")
     print(f"  Total predictions: {len(all_predictions)}")
@@ -358,14 +407,22 @@ def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = 
     print(f"  mAP50-95: {metrics['metrics/mAP50-95(B)']:.4f}")
 
     # Return results in YOLO format
-    return type('obj', (object,), {'results_dict': metrics})()
+    return type("obj", (object,), {"results_dict": metrics})()
+
+
+def class_match(my_class, rfdetr_class):
+    if my_class == 0 and rfdetr_class == 17:
+        return True
+    return False
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Test performance of model on dataset")
     parser.add_argument("model_path", type=str)
     parser.add_argument("data_yaml", type=str)
-    parser.add_argument("--conf", type=float, default=0.001, help="Confidence threshold (default: 0.25)")
+    parser.add_argument(
+        "--conf", type=float, default=0.001, help="Confidence threshold (default: 0.25)"
+    )
 
     args = parser.parse_args()
 

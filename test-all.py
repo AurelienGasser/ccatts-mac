@@ -175,8 +175,8 @@ def main():
         help="Path to the data YAML file"
     )
     parser.add_argument(
-        "--conf", type=float, default=0.001,
-        help="Confidence threshold (default: 0.001)"
+        "--conf", type=float, default=0.5,
+        help="Confidence threshold (default: 0.5)"
     )
 
     args = parser.parse_args()

@@ -21,3 +21,4 @@ results.txt
 results.csv
 results.backup.*.txt
 results.backup.*.csv
+*.pth
