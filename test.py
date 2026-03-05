@@ -29,16 +29,15 @@ def test_model(data_yaml: str, model_path: str, device: str = "mps", conf: float
         Validation results object from YOLO
     """
 
-    if "detr" in model_path.lower():
-        # RF-DETR model
-        print("Using RF-DETR model")
-        model = RFDETRMedium()
-        return validate_rfdetr(model, data_yaml, conf_threshold=conf, split=SPLIT)
+    if model_path.startswith("rf-detr"):
+        return test_rfdetr(model_path, data_yaml, conf_threshold=conf, split=SPLIT)
     else:
         # Default to YOLO
-        model = YOLO(model_path, verbose=False)
+        return test_yolo(model_path, data_yaml, device, conf)
 
-    # conf?
+
+def test_yolo(model_path, data_yaml, device, conf):
+    model = YOLO(model_path, verbose=False)
     # augment?
     # agnostic_nms?
     # single_cls?
@@ -55,7 +54,6 @@ def test_model(data_yaml: str, model_path: str, device: str = "mps", conf: float
         # "visualize": True,
         "name": name,
     }
-
     model_filename = os.path.basename(model_path)
     if re.search(r"^yolo[0-9]+[nsmlx]\.pt$", model_filename):
         kwargs["project"] = model_filename.replace(".pt", "")
@@ -65,7 +63,6 @@ def test_model(data_yaml: str, model_path: str, device: str = "mps", conf: float
         kwargs["data"] = str(Path(new_dataset_dir) / "data.yaml")
     else:
         kwargs["project"] = model_path.split("/")[-3]
-
     return model.val(**kwargs)
 
 
@@ -160,17 +157,6 @@ def yolo_to_xyxy(yolo_box, img_width, img_height):
 
 
 def load_yolo_annotations(label_path, img_width, img_height):
-    """
-    Load YOLO format annotations from a label file.
-
-    Args:
-        label_path: Path to YOLO format label file
-        img_width: Image width in pixels
-        img_height: Image height in pixels
-
-    Returns:
-        List of (class_id, box_xyxy) tuples
-    """
     annotations = []
     if not os.path.exists(label_path):
         return annotations
@@ -272,20 +258,12 @@ def calculate_metrics_from_matches(all_predictions, all_ground_truths, iou_thres
     }
 
 
-def validate_rfdetr(model, data_yaml: str, conf_threshold: float = 0.001, split: str = "test"):
-    """
-    Validate RF-DETR model on a dataset in YOLO format.
+def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = "test"):
+    if model_path == "rf-detr-m":
+        model = RFDETRMedium()
+    else:
+        raise Exception(f"Unsupported RF-DETR model: {model_path}")
 
-    Args:
-        model: RF-DETR model instance
-        data_yaml: Path to dataset YAML file
-        conf_threshold: Confidence threshold for predictions
-        split: Dataset split to validate on ('test', 'val', etc.)
-
-    Returns:
-        Object with results_dict containing metrics
-    """
-    # Load dataset configuration
     with open(data_yaml, 'r') as f:
         data_config = yaml.safe_load(f)
 
@@ -299,9 +277,6 @@ def validate_rfdetr(model, data_yaml: str, conf_threshold: float = 0.001, split:
         images_dir = dataset_root / split / "images"
 
     labels_dir = images_dir.parent / "labels"
-
-    print(f"Validating on images in: {images_dir}")
-    print(f"Using labels from: {labels_dir}")
 
     # Get all image files
     image_files = []
@@ -318,8 +293,6 @@ def validate_rfdetr(model, data_yaml: str, conf_threshold: float = 0.001, split:
                 'metrics/mAP50-95(B)': 0.0,
             }
         })()
-
-    print(f"Found {len(image_files)} images")
 
     # IoU thresholds for mAP calculation (0.5 to 0.95 in steps of 0.05)
     iou_thresholds = [0.5 + 0.05 * i for i in range(10)]
@@ -376,7 +349,7 @@ def validate_rfdetr(model, data_yaml: str, conf_threshold: float = 0.001, split:
     # Calculate metrics
     metrics = calculate_metrics_from_matches(all_predictions, total_ground_truths, iou_thresholds)
 
-    print(f"\nValidation complete:")
+    print("\nValidation complete:")
     print(f"  Total predictions: {len(all_predictions)}")
     print(f"  Total ground truths: {total_ground_truths}")
     print(f"  Precision: {metrics['metrics/precision(B)']:.4f}")
