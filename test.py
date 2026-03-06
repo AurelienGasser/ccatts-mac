@@ -247,9 +247,6 @@ def calculate_metrics_from_matches(all_predictions, all_ground_truths, iou_thres
 
     # Get final precision and recall
     final_tp = sum(1 for _, _, matches in all_predictions if matches.get(0.5, False))
-    print("final_tp:", final_tp)
-    print("all_predictions:", len(all_predictions))
-    print("all_ground_truths:", all_ground_truths)
     final_precision = final_tp / len(all_predictions) if len(all_predictions) > 0 else 0
     final_recall = final_tp / all_ground_truths if all_ground_truths > 0 else 0
 
@@ -376,21 +373,20 @@ def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = 
         for pred_conf, pred_class, pred_box in predictions:
             matches = {}
 
+            if pred_class != 17: # not cat
+                continue
+
             for iou_thresh in iou_thresholds:
                 matched = False
                 best_iou = 0.0
 
                 for gt_class, gt_box in gt_annotations:
-                    # Only match if classes are the same
-                    if class_match(gt_class, pred_class):
-                        iou = calculate_iou(pred_box, gt_box)
-                        if iou >= iou_thresh and iou > best_iou:
-                            matched = True
-                            best_iou = iou
+                    iou = calculate_iou(pred_box, gt_box)
+                    if iou >= iou_thresh and iou > best_iou:
+                        matched = True
+                        best_iou = iou
 
                 matches[iou_thresh] = matched
-            if matches.get(0.5, False):
-                print((pred_conf, pred_class, matches))
             all_predictions.append((pred_conf, pred_class, matches))
 
     # Calculate metrics
@@ -408,12 +404,6 @@ def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = 
 
     # Return results in YOLO format
     return type("obj", (object,), {"results_dict": metrics})()
-
-
-def class_match(my_class, rfdetr_class):
-    if my_class == 0 and rfdetr_class == 17:
-        return True
-    return False
 
 
 if __name__ == "__main__":
