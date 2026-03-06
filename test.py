@@ -226,18 +226,18 @@ def calculate_metrics_from_matches(all_predictions, all_ground_truths, iou_thres
             precisions.append(precision)
             recalls.append(recall)
 
-        # Calculate AP using 11-point interpolation (simplified)
+        # Calculate AP using 101-point interpolation (COCO-style)
         ap = 0.0
-        if len(recalls) > 0:
-            # Use trapezoidal rule for area under PR curve
-            recall_levels = np.linspace(0, 1, 11)
+        if len(recalls) > 0 and max(recalls) > 0:
+            # Use 101 recall thresholds from 0.0 to 1.0
+            recall_thresholds = np.linspace(0, 1, 101)
             interpolated_precisions = []
 
-            for r_level in recall_levels:
-                # Find maximum precision at recall >= r_level
+            for r_thresh in recall_thresholds:
+                # Find maximum precision at recall >= r_thresh
                 max_prec = 0.0
                 for i, r in enumerate(recalls):
-                    if r >= r_level:
+                    if r >= r_thresh:
                         max_prec = max(max_prec, precisions[i])
                 interpolated_precisions.append(max_prec)
 
@@ -245,7 +245,7 @@ def calculate_metrics_from_matches(all_predictions, all_ground_truths, iou_thres
 
         aps.append(ap)
 
-    # Get final precision and recall
+    # Get final precision and recall at IoU=0.5
     final_tp = sum(1 for _, _, matches in all_predictions if matches.get(0.5, False))
     final_precision = final_tp / len(all_predictions) if len(all_predictions) > 0 else 0
     final_recall = final_tp / all_ground_truths if all_ground_truths > 0 else 0
@@ -369,24 +369,42 @@ def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = 
         # Run inference using predict_image
         predictions = predict_image(model, img_path, conf_threshold)
 
-        # Match predictions to ground truths at different IoU thresholds
-        for pred_conf, pred_class, pred_box in predictions:
-            matches = {}
+        # Filter predictions for cat class (17)
+        cat_predictions = [(conf, cls, box) for conf, cls, box in predictions if cls == 17]
 
-            if pred_class != 17: # not cat
-                continue
+        # Sort predictions by confidence (descending) for proper matching
+        cat_predictions.sort(key=lambda x: x[0], reverse=True)
+
+        # For each IoU threshold, track which ground truths have been matched
+        gt_matched = {iou_thresh: set() for iou_thresh in iou_thresholds}
+
+        # Match predictions to ground truths at different IoU thresholds
+        for pred_conf, pred_class, pred_box in cat_predictions:
+            matches = {}
 
             for iou_thresh in iou_thresholds:
                 matched = False
                 best_iou = 0.0
+                best_gt_idx = -1
 
-                for gt_class, gt_box in gt_annotations:
+                # Find best matching ground truth that hasn't been matched yet
+                for gt_idx, (_, gt_box) in enumerate(gt_annotations):
+                    # Skip if this ground truth is already matched at this threshold
+                    if gt_idx in gt_matched[iou_thresh]:
+                        continue
+
                     iou = calculate_iou(pred_box, gt_box)
                     if iou >= iou_thresh and iou > best_iou:
-                        matched = True
                         best_iou = iou
+                        best_gt_idx = gt_idx
+                        matched = True
+
+                # Mark the ground truth as matched if we found one
+                if matched and best_gt_idx >= 0:
+                    gt_matched[iou_thresh].add(best_gt_idx)
 
                 matches[iou_thresh] = matched
+
             all_predictions.append((pred_conf, pred_class, matches))
 
     # Calculate metrics
