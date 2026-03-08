@@ -9,7 +9,9 @@ from PIL import Image
 from rfdetr import RFDETRMedium, RFDETRNano, RFDETRSmall
 import numpy as np
 import yaml
-
+from transformers import DetrImageProcessor, DetrForObjectDetection
+import torch
+from PIL import Image
 
 SPLIT = "test"
 remapped_data_folder = None
@@ -33,6 +35,8 @@ def test_model(
 
     if model_path.startswith("rf-detr"):
         return test_rfdetr(model_path, data_yaml, conf_threshold=conf, split=SPLIT)
+    elif model_path.startswith("detr"):
+        return test_detr(model_path, data_yaml, conf_threshold=conf, split=SPLIT)
     else:
         # Default to YOLO
         return test_yolo(model_path, data_yaml, device, conf)
@@ -264,7 +268,150 @@ def calculate_metrics_from_matches(all_predictions, all_ground_truths, iou_thres
     }
 
 
-def predict_image(model, image_path: str, conf_threshold: float = 0.5):
+def test_detr(model_path, data_yaml: str, conf_threshold: float, split: str = "test"):
+    # Load model and processor
+    print("Loading DETR model...")
+
+    if model_path == "detr-resnet-50":
+        model_name = "facebook/detr-resnet-50"
+    elif model_path == "detr-resnet-101":
+        model_name = "facebook/detr-resnet-101"
+    else:
+        raise Exception(f"Unsupported DETR model: {model_path}")
+
+    processor = DetrImageProcessor.from_pretrained(model_name)
+    model = DetrForObjectDetection.from_pretrained(model_name)
+
+    images_with_annotations = get_images(data_yaml, split)
+    if len(images_with_annotations) == 0:
+        print("No images to test.")
+        return type(
+            "obj",
+            (object,),
+            {
+                "results_dict": {
+                    "metrics/precision(B)": 0.0,
+                    "metrics/recall(B)": 0.0,
+                    "metrics/mAP50(B)": 0.0,
+                    "metrics/mAP50-95(B)": 0.0,
+                }
+            },
+        )()
+
+    iou_thresholds = [0.5 + 0.05 * i for i in range(10)]
+    all_predictions = []
+    total_ground_truths = 0
+
+    # Process each image
+    for img_idx, (img_path, gt_annotations) in enumerate(images_with_annotations):
+        if (img_idx + 1) % 50 == 0:
+            print(f"Processing image {img_idx + 1}/{len(images_with_annotations)}")
+
+        total_ground_truths += len(gt_annotations)
+        detr_predictions = predict_detr(model, processor, img_path, conf_threshold)[0]
+
+        # transform to RF-DETR format
+        rfdetr_predictions = []
+        for idx in range(len(detr_predictions["scores"])):
+            confidence = detr_predictions["scores"][idx].item()
+            class_id = detr_predictions["labels"][idx].item()
+            box = detr_predictions["boxes"][idx].tolist()
+            rfdetr_predictions.append((confidence, class_id, box))
+
+        new_predictions = process_predictions(
+            rfdetr_predictions, gt_annotations, iou_thresholds
+        )
+        all_predictions.extend(new_predictions)
+
+    metrics = calculate_metrics_from_matches(
+        all_predictions, total_ground_truths, iou_thresholds
+    )
+
+    print("\nValidation complete:")
+    print(f"  Total predictions: {len(all_predictions)}")
+    print(f"  Total ground truths: {total_ground_truths}")
+    print(f"  Precision: {metrics['metrics/precision(B)']:.4f}")
+    print(f"  Recall: {metrics['metrics/recall(B)']:.4f}")
+    print(f"  mAP50: {metrics['metrics/mAP50(B)']:.4f}")
+    print(f"  mAP50-95: {metrics['metrics/mAP50-95(B)']:.4f}")
+
+    # Return results in YOLO format
+    return type("obj", (object,), {"results_dict": metrics})()
+
+
+def predict_detr(model, processor, image_path: str, conf_threshold):
+    image = Image.open(image_path).convert("RGB")
+    inputs = processor(images=image, return_tensors="pt")
+    with torch.no_grad():
+        outputs = model(**inputs)
+    target_sizes = torch.tensor([image.size[::-1]])
+    results = processor.post_process_object_detection(
+        outputs, target_sizes=target_sizes, threshold=conf_threshold
+    )
+    return results
+
+
+def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = "test"):
+    if model_path == "rf-detr-m":
+        model = RFDETRMedium()
+    elif model_path == "rf-detr-s":
+        model = RFDETRSmall()
+    elif model_path == "rf-detr-n":
+        model = RFDETRNano()
+    else:
+        raise Exception(f"Unsupported RF-DETR model: {model_path}")
+
+    model.optimize_for_inference()
+    images_with_annotations = get_images(data_yaml, split)
+    if len(images_with_annotations) == 0:
+        print("No images to test.")
+        return type(
+            "obj",
+            (object,),
+            {
+                "results_dict": {
+                    "metrics/precision(B)": 0.0,
+                    "metrics/recall(B)": 0.0,
+                    "metrics/mAP50(B)": 0.0,
+                    "metrics/mAP50-95(B)": 0.0,
+                }
+            },
+        )()
+
+    # IoU thresholds for mAP calculation (0.5 to 0.95 in steps of 0.05)
+    iou_thresholds = [0.5 + 0.05 * i for i in range(10)]
+
+    all_predictions = []  # (confidence, class_id, {iou_thresh: matched})
+    total_ground_truths = 0
+
+    # Process each image
+    for img_idx, (img_path, gt_annotations) in enumerate(images_with_annotations):
+        if (img_idx + 1) % 50 == 0:
+            print(f"Processing image {img_idx + 1}/{len(images_with_annotations)}")
+        total_ground_truths += len(gt_annotations)
+        predictions = predict_rfdetr(model, img_path, conf_threshold)
+        new_predictions = process_predictions(
+            predictions, gt_annotations, iou_thresholds
+        )
+        all_predictions.extend(new_predictions)
+
+    metrics = calculate_metrics_from_matches(
+        all_predictions, total_ground_truths, iou_thresholds
+    )
+
+    print("\nValidation complete:")
+    print(f"  Total predictions: {len(all_predictions)}")
+    print(f"  Total ground truths: {total_ground_truths}")
+    print(f"  Precision: {metrics['metrics/precision(B)']:.4f}")
+    print(f"  Recall: {metrics['metrics/recall(B)']:.4f}")
+    print(f"  mAP50: {metrics['metrics/mAP50(B)']:.4f}")
+    print(f"  mAP50-95: {metrics['metrics/mAP50-95(B)']:.4f}")
+
+    # Return results in YOLO format
+    return type("obj", (object,), {"results_dict": metrics})()
+
+
+def predict_rfdetr(model, image_path: str, conf_threshold: float = 0.5):
     """
     Run prediction on a single image using RF-DETR model.
 
@@ -300,17 +447,53 @@ def predict_image(model, image_path: str, conf_threshold: float = 0.5):
     return predictions
 
 
-def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = "test"):
-    if model_path == "rf-detr-m":
-        model = RFDETRMedium()
-    elif model_path == "rf-detr-s":
-        model = RFDETRSmall()
-    elif model_path == "rf-detr-n":
-        model = RFDETRNano()
-    else:
-        raise Exception(f"Unsupported RF-DETR model: {model_path}")
+def process_predictions(predictions, gt_annotations, iou_thresholds):
 
-    model.optimize_for_inference()
+    res = []
+    # Filter predictions for cat class (17) and dog class (18)
+    cat_predictions = [
+        (conf, cls, box) for conf, cls, box in predictions if cls == 17 or cls == 18
+    ]
+
+    # Sort predictions by confidence (descending) for proper matching
+    cat_predictions.sort(key=lambda x: x[0], reverse=True)
+
+    # For each IoU threshold, track which ground truths have been matched
+    gt_matched = {iou_thresh: set() for iou_thresh in iou_thresholds}
+
+    # Match predictions to ground truths at different IoU thresholds
+    for pred_conf, pred_class, pred_box in cat_predictions:
+        matches = {}
+
+        for iou_thresh in iou_thresholds:
+            matched = False
+            best_iou = 0.0
+            best_gt_idx = -1
+
+            # Find best matching ground truth that hasn't been matched yet
+            for gt_idx, (_, gt_box) in enumerate(gt_annotations):
+                # Skip if this ground truth is already matched at this threshold
+                if gt_idx in gt_matched[iou_thresh]:
+                    continue
+
+                iou = calculate_iou(pred_box, gt_box)
+                if iou >= iou_thresh and iou > best_iou:
+                    best_iou = iou
+                    best_gt_idx = gt_idx
+                    matched = True
+
+            # Mark the ground truth as matched if we found one
+            if matched and best_gt_idx >= 0:
+                gt_matched[iou_thresh].add(best_gt_idx)
+
+            matches[iou_thresh] = matched
+
+        res.append((pred_conf, pred_class, matches))
+
+    return res
+
+
+def get_images(data_yaml: str, split: str):
 
     with open(data_yaml, "r") as f:
         data_config = yaml.safe_load(f)
@@ -333,95 +516,20 @@ def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = 
 
     if len(image_files) == 0:
         print(f"Warning: No images found in {images_dir}")
-        return type(
-            "obj",
-            (object,),
-            {
-                "results_dict": {
-                    "metrics/precision(B)": 0.0,
-                    "metrics/recall(B)": 0.0,
-                    "metrics/mAP50(B)": 0.0,
-                    "metrics/mAP50-95(B)": 0.0,
-                }
-            },
-        )()
+        return [], []
 
-    # IoU thresholds for mAP calculation (0.5 to 0.95 in steps of 0.05)
-    iou_thresholds = [0.5 + 0.05 * i for i in range(10)]
+    images = []
 
-    all_predictions = []  # (confidence, class_id, {iou_thresh: matched})
-    total_ground_truths = 0
-
-    # Process each image
-    for img_idx, img_path in enumerate(image_files):
-        if (img_idx + 1) % 50 == 0:
-            print(f"Processing image {img_idx + 1}/{len(image_files)}")
-
-        # Load image to get dimensions
+    for _, img_path in enumerate(image_files):
         image = Image.open(img_path).convert("RGB")
         img_width, img_height = image.size
 
         # Load ground truth annotations
         label_path = labels_dir / (img_path.stem + ".txt")
         gt_annotations = load_yolo_annotations(label_path, img_width, img_height)
-        total_ground_truths += len(gt_annotations)
+        images.append((img_path, gt_annotations))
 
-        # Run inference using predict_image
-        predictions = predict_image(model, img_path, conf_threshold)
-
-        # Filter predictions for cat class (17)
-        cat_predictions = [(conf, cls, box) for conf, cls, box in predictions if cls == 17]
-
-        # Sort predictions by confidence (descending) for proper matching
-        cat_predictions.sort(key=lambda x: x[0], reverse=True)
-
-        # For each IoU threshold, track which ground truths have been matched
-        gt_matched = {iou_thresh: set() for iou_thresh in iou_thresholds}
-
-        # Match predictions to ground truths at different IoU thresholds
-        for pred_conf, pred_class, pred_box in cat_predictions:
-            matches = {}
-
-            for iou_thresh in iou_thresholds:
-                matched = False
-                best_iou = 0.0
-                best_gt_idx = -1
-
-                # Find best matching ground truth that hasn't been matched yet
-                for gt_idx, (_, gt_box) in enumerate(gt_annotations):
-                    # Skip if this ground truth is already matched at this threshold
-                    if gt_idx in gt_matched[iou_thresh]:
-                        continue
-
-                    iou = calculate_iou(pred_box, gt_box)
-                    if iou >= iou_thresh and iou > best_iou:
-                        best_iou = iou
-                        best_gt_idx = gt_idx
-                        matched = True
-
-                # Mark the ground truth as matched if we found one
-                if matched and best_gt_idx >= 0:
-                    gt_matched[iou_thresh].add(best_gt_idx)
-
-                matches[iou_thresh] = matched
-
-            all_predictions.append((pred_conf, pred_class, matches))
-
-    # Calculate metrics
-    metrics = calculate_metrics_from_matches(
-        all_predictions, total_ground_truths, iou_thresholds
-    )
-
-    print("\nValidation complete:")
-    print(f"  Total predictions: {len(all_predictions)}")
-    print(f"  Total ground truths: {total_ground_truths}")
-    print(f"  Precision: {metrics['metrics/precision(B)']:.4f}")
-    print(f"  Recall: {metrics['metrics/recall(B)']:.4f}")
-    print(f"  mAP50: {metrics['metrics/mAP50(B)']:.4f}")
-    print(f"  mAP50-95: {metrics['metrics/mAP50-95(B)']:.4f}")
-
-    # Return results in YOLO format
-    return type("obj", (object,), {"results_dict": metrics})()
+    return images
 
 
 if __name__ == "__main__":
