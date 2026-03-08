@@ -204,18 +204,18 @@ def main():
     print_table(results, args.data_yaml, args.conf, args.dogs)
 
     # Backup old results files if they exist
-    backup_file('results.txt')
-    backup_file('results.csv')
+    backup_file('results/results.txt')
+    backup_file('results/results.csv')
 
     # Write results to files
-    with open('results.txt', 'w') as f:
+    with open('results/results.txt', 'w') as f:
         table_lines = format_table(results, args.data_yaml, args.conf, args.dogs)
         for line in table_lines:
             f.write(line + "\n")
 
-    write_csv(results, 'results.csv', args.data_yaml, args.conf, args.dogs)
+    write_csv(results, 'results/results.csv', args.data_yaml, args.conf, args.dogs)
 
-    print("\nResults written to results.txt and results.csv")
+    print("\nResults written to results/results.txt and results/results.csv")
 
 
 if __name__ == "__main__":
