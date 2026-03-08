@@ -13,22 +13,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from typing import List, Tuple, Dict, Any
-
 from test import test_model
-
-
-def run_test(data_yaml: str, model_path: str, conf: float) -> Tuple[str, Dict[str, Any]]:
-    try:
-        val_results = test_model(data_yaml, model_path, conf=conf)
-        results = {
-            'precision': val_results.results_dict.get('metrics/precision(B)', 'N/A'),
-            'recall': val_results.results_dict.get('metrics/recall(B)', 'N/A'),
-            'mAP50': val_results.results_dict.get('metrics/mAP50(B)', 'N/A'),
-            'mAP50-95': val_results.results_dict.get('metrics/mAP50-95(B)', 'N/A'),
-        }
-        return model_path, results
-    except Exception as e:
-        return model_path, {'error': str(e)}
 
 
 def read_models_from_file(filepath: str) -> List[str]:
@@ -51,7 +36,7 @@ def read_models_from_file(filepath: str) -> List[str]:
     return models
 
 
-def format_table(results: List[Tuple[str, Dict[str, Any]]], data_yaml: str, conf: float) -> List[str]:
+def format_table(results: List[Tuple[str, Dict[str, Any]]], data_yaml: str, conf: float, dogs: bool) -> List[str]:
     """
     Format results as a table.
 
@@ -71,6 +56,7 @@ def format_table(results: List[Tuple[str, Dict[str, Any]]], data_yaml: str, conf
     # Add data_yaml and confidence info at the top if provided
     lines.append(f"Data YAML: {data_yaml}")
     lines.append(f"Confidence: {conf}")
+    lines.append(f"Dogs: {dogs}")
     lines.append("")
 
     # Calculate column widths
@@ -79,7 +65,8 @@ def format_table(results: List[Tuple[str, Dict[str, Any]]], data_yaml: str, conf
     max_model_width = min(max_model_width, 80)  # Cap at 80 chars
 
     # Build header
-    header = f"{'Model':<{max_model_width}} | {'Precision':<10} | {'Recall':<10} | {'mAP50':<10} | {'mAP50-95':<10}"
+    # header = f"{'Model':<{max_model_width}} | {'Precision':<10} | {'Recall':<10} | {'F1':<10} | {'mAP50':<10} | {'mAP50-95':<10}"
+    header = f"{'Model':<{max_model_width}} | {'Precision':<10} | {'Recall':<10} | {'F1':<10}"
     separator = "-" * len(header)
 
     lines.append(separator)
@@ -92,23 +79,21 @@ def format_table(results: List[Tuple[str, Dict[str, Any]]], data_yaml: str, conf
         # Truncate model path if too long
         display_model = end_of_model_path if len(end_of_model_path) <= max_model_width else "..." + end_of_model_path[-(max_model_width-3):]
 
-        if 'error' in result:
-            error_msg = result['error'][:40]  # Truncate error message
-            lines.append(f"{display_model:<{max_model_width}} | ERROR: {error_msg}")
-        else:
-            precision = f"{result['precision']:.4f}" if isinstance(result['precision'], float) else str(result['precision'])
-            recall = f"{result['recall']:.4f}" if isinstance(result['recall'], float) else str(result['recall'])
-            map50 = f"{result['mAP50']:.4f}" if isinstance(result['mAP50'], float) else str(result['mAP50'])
-            map50_95 = f"{result['mAP50-95']:.4f}" if isinstance(result['mAP50-95'], float) else str(result['mAP50-95'])
+        precision = f"{result['precision']:.4f}" if isinstance(result['precision'], float) else str(result['precision'])
+        recall = f"{result['recall']:.4f}" if isinstance(result['recall'], float) else str(result['recall'])
+        f1 = f"{result['f1']:.4f}" if isinstance(result['f1'], float) else str(result['f1'])
+        map50 = f"{result['mAP50']:.4f}" if isinstance(result['mAP50'], float) else str(result['mAP50'])
+        map50_95 = f"{result['mAP50-95']:.4f}" if isinstance(result['mAP50-95'], float) else str(result['mAP50-95'])
 
-            lines.append(f"{display_model:<{max_model_width}} | {precision:<10} | {recall:<10} | {map50:<10} | {map50_95:<10}")
+        lines.append(f"{display_model:<{max_model_width}} | {precision:<10} | {recall:<10} | {f1:<10}")
+        # lines.append(f"{display_model:<{max_model_width}} | {precision:<10} | {recall:<10} | {f1:<10} | {map50:<10} | {map50_95:<10}")
 
     lines.append(separator)
 
     return lines
 
 
-def print_table(results: List[Tuple[str, Dict[str, Any]]], data_yaml: str, conf: float):
+def print_table(results: List[Tuple[str, Dict[str, Any]]], data_yaml: str, conf: float, dogs: bool):
     """
     Print results in a formatted table.
 
@@ -117,7 +102,7 @@ def print_table(results: List[Tuple[str, Dict[str, Any]]], data_yaml: str, conf:
         data_yaml: Path to the data YAML file used for testing
         conf: Confidence threshold used for testing
     """
-    lines = format_table(results, data_yaml, conf)
+    lines = format_table(results, data_yaml, conf, dogs)
     for line in lines:
         print(line)
 
@@ -137,7 +122,7 @@ def backup_file(filepath: str):
         print(f"Backed up {filepath} to {backup_path.name}")
 
 
-def write_csv(results: List[Tuple[str, Dict[str, Any]]], filepath: str, data_yaml: str, conf: float):
+def write_csv(results: List[Tuple[str, Dict[str, Any]]], filepath: str, data_yaml: str, conf: float, dogs: bool):
     """
     Write results to a CSV file.
 
@@ -151,7 +136,7 @@ def write_csv(results: List[Tuple[str, Dict[str, Any]]], filepath: str, data_yam
         writer = csv.writer(f)
 
         # Write column headers
-        writer.writerow([f'Model (data = {data_yaml}, conf = {conf})', 'Precision', 'Recall', 'mAP50', 'mAP50-95', 'Error'])
+        writer.writerow([f'Model (data = {data_yaml}, conf = {conf}), dogs = {dogs}', 'Precision', 'Recall', 'F1', 'mAP50', 'mAP50-95', 'Error'])
 
         # Write results
         for model, result in results:
@@ -159,7 +144,8 @@ def write_csv(results: List[Tuple[str, Dict[str, Any]]], filepath: str, data_yam
             recall = result['recall']
             map50 = result['mAP50']
             map50_95 = result['mAP50-95']
-            writer.writerow([model, precision, recall, map50, map50_95, ''])
+            f1 = result['f1']
+            writer.writerow([model, precision, recall, f1, map50, map50_95, ''])
 
 
 def main():
@@ -177,6 +163,11 @@ def main():
     parser.add_argument(
         "--conf", type=float, default=0.5,
         help="Confidence threshold (default: 0.5)"
+    )
+    parser.add_argument(
+        "--dogs", action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Treat dogs as cats"
     )
 
     args = parser.parse_args()
@@ -201,19 +192,16 @@ def main():
 
     for i, model in enumerate(models, 1):
         print(f"[{i}/{len(models)}] Testing: {model}")
-        model_path, result = run_test(args.data_yaml, model, args.conf)
-        if 'error' in result:
-            print(f"Error testing model '{model}': {result['error']}", file=sys.stderr)
-            exit(1)
-        results.append((model_path, result))
+        result = test_model(args.data_yaml, model, conf=args.conf, dogs=args.dogs)
+        results.append((model, result))
 
-    results.sort(key=lambda x: -x[1]['mAP50'])
+    results.sort(key=lambda x: -x[1]['f1'])
 
     # Display results table
     print("\n" + "=" * 80)
     print("RESULTS")
     print("=" * 80 + "\n")
-    print_table(results, args.data_yaml, args.conf)
+    print_table(results, args.data_yaml, args.conf, args.dogs)
 
     # Backup old results files if they exist
     backup_file('results.txt')
@@ -221,11 +209,11 @@ def main():
 
     # Write results to files
     with open('results.txt', 'w') as f:
-        table_lines = format_table(results, args.data_yaml, args.conf)
+        table_lines = format_table(results, args.data_yaml, args.conf, args.dogs)
         for line in table_lines:
             f.write(line + "\n")
 
-    write_csv(results, 'results.csv', args.data_yaml, args.conf)
+    write_csv(results, 'results.csv', args.data_yaml, args.conf, args.dogs)
 
     print("\nResults written to results.txt and results.csv")
 

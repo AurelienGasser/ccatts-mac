@@ -18,7 +18,12 @@ remapped_data_folder = None
 
 
 def test_model(
-    data_yaml: str, model_path: str, device: str = "mps", conf: float = 0.001
+    data_yaml: str,
+    model_path: str,
+    device: str = "mps",
+    conf: float = 0.001,
+    use_yolo_val_method: bool = False,
+    dogs: bool = False,
 ):
     """
     Test a YOLO or DETR model on a dataset.
@@ -33,16 +38,31 @@ def test_model(
         Validation results object from YOLO
     """
 
+    res = None
     if model_path.startswith("rf-detr"):
-        return test_rfdetr(model_path, data_yaml, conf_threshold=conf, split=SPLIT)
+        res = test_rfdetr(model_path, data_yaml, conf_threshold=conf, split=SPLIT, dogs=dogs)
     elif model_path.startswith("detr"):
-        return test_detr(model_path, data_yaml, conf_threshold=conf, split=SPLIT)
+        res = test_detr(model_path, data_yaml, conf_threshold=conf, split=SPLIT, dogs=dogs)
     else:
         # Default to YOLO
-        return test_yolo(model_path, data_yaml, device, conf)
+        res = test_yolo(
+            model_path, data_yaml, device, conf, use_val_method=use_yolo_val_method, dogs=dogs
+        )
+
+    precision = res.results_dict.get('metrics/precision(B)', 'N/A')
+    recall = res.results_dict.get('metrics/recall(B)', 'N/A')
+    results = {
+            'precision': precision,
+            'recall': recall,
+            'f1': 2 * precision * recall / (precision + recall) if precision != 'N/A' and recall != 'N/A' and (precision + recall) > 0 else 'N/A',
+            'mAP50': res.results_dict.get('metrics/mAP50(B)', 'N/A'),
+            'mAP50-95': res.results_dict.get('metrics/mAP50-95(B)', 'N/A'),
+        }
+
+    return results
 
 
-def test_yolo(model_path, data_yaml, device, conf):
+def test_yolo(model_path, data_yaml, device, conf, use_val_method=False, dogs=False):
     model = YOLO(model_path, verbose=False)
     # augment?
     # agnostic_nms?
@@ -65,11 +85,78 @@ def test_yolo(model_path, data_yaml, device, conf):
         kwargs["project"] = model_filename.replace(".pt", "")
         original_dataset_dir = Path(data_yaml).parent
         new_dataset_dir = remap_annotations(original_dataset_dir)
-        kwargs["classes"] = [15]
+        kwargs["classes"] = [15, 16] if dogs else [15]
         kwargs["data"] = str(Path(new_dataset_dir) / "data.yaml")
     else:
         kwargs["project"] = model_path.split("/")[-3]
-    return model.val(**kwargs)
+
+    if use_val_method:
+        return model.val(**kwargs)
+
+    conf_threshold = kwargs["conf"]
+    data_yaml = kwargs["data"]
+    split = kwargs["split"]
+    classes = kwargs["classes"]
+
+    images_with_annotations = get_images(data_yaml, split)
+    if len(images_with_annotations) == 0:
+        print("No images to test.")
+        return empty_result()
+
+    iou_thresholds = [0.5 + 0.05 * i for i in range(10)]
+    all_predictions = []  # (confidence, class_id, {iou_thresh: matched})
+    total_ground_truths = 0
+
+    # Process each image
+    for img_idx, (img_path, gt_annotations) in enumerate(images_with_annotations):
+        # if (img_idx + 1) % 50 == 0:
+        #     print(f"Processing image {img_idx + 1}/{len(images_with_annotations)}")
+        total_ground_truths += len(gt_annotations)
+        predictions = predict_yolo(model, img_path, classes, conf_threshold)
+        new_predictions = process_predictions(
+            predictions, gt_annotations, iou_thresholds, classes
+        )
+        all_predictions.extend(new_predictions)
+
+    metrics = calculate_metrics_from_matches(
+        all_predictions, total_ground_truths, iou_thresholds
+    )
+
+    return type("obj", (object,), {"results_dict": metrics})()
+
+
+def empty_result():
+    return type(
+        "obj",
+        (object,),
+        {
+            "results_dict": {
+                "metrics/precision(B)": 0.0,
+                "metrics/recall(B)": 0.0,
+                "metrics/mAP50(B)": 0.0,
+                "metrics/mAP50-95(B)": 0.0,
+            }
+        },
+    )()
+
+
+def predict_yolo(model, image_path: str, classes, conf_threshold: float):
+    results = model.predict(
+        source=image_path,
+        conf=conf_threshold,
+        save=False,
+        verbose=False,
+        classes=classes,
+        device="mps",
+    )
+    result = results[0]
+    predictions = []
+    for i, box in enumerate(result.boxes):
+        cls = int(box.cls[0])
+        conf = float(box.conf[0])
+        coords = box.xyxy[0].tolist()
+        predictions.append((conf, cls, coords))
+    return predictions
 
 
 def remap_annotations(original_dataset_dir: str) -> str:
@@ -268,7 +355,7 @@ def calculate_metrics_from_matches(all_predictions, all_ground_truths, iou_thres
     }
 
 
-def test_detr(model_path, data_yaml: str, conf_threshold: float, split: str = "test"):
+def test_detr(model_path, data_yaml: str, conf_threshold: float, split: str = "test", dogs: bool = False):
     # Load model and processor
     print("Loading DETR model...")
 
@@ -285,18 +372,7 @@ def test_detr(model_path, data_yaml: str, conf_threshold: float, split: str = "t
     images_with_annotations = get_images(data_yaml, split)
     if len(images_with_annotations) == 0:
         print("No images to test.")
-        return type(
-            "obj",
-            (object,),
-            {
-                "results_dict": {
-                    "metrics/precision(B)": 0.0,
-                    "metrics/recall(B)": 0.0,
-                    "metrics/mAP50(B)": 0.0,
-                    "metrics/mAP50-95(B)": 0.0,
-                }
-            },
-        )()
+        return empty_result()
 
     iou_thresholds = [0.5 + 0.05 * i for i in range(10)]
     all_predictions = []
@@ -304,8 +380,8 @@ def test_detr(model_path, data_yaml: str, conf_threshold: float, split: str = "t
 
     # Process each image
     for img_idx, (img_path, gt_annotations) in enumerate(images_with_annotations):
-        if (img_idx + 1) % 50 == 0:
-            print(f"Processing image {img_idx + 1}/{len(images_with_annotations)}")
+        # if (img_idx + 1) % 50 == 0:
+        #     print(f"Processing image {img_idx + 1}/{len(images_with_annotations)}")
 
         total_ground_truths += len(gt_annotations)
         detr_predictions = predict_detr(model, processor, img_path, conf_threshold)[0]
@@ -319,7 +395,10 @@ def test_detr(model_path, data_yaml: str, conf_threshold: float, split: str = "t
             rfdetr_predictions.append((confidence, class_id, box))
 
         new_predictions = process_predictions(
-            rfdetr_predictions, gt_annotations, iou_thresholds
+            rfdetr_predictions,
+            gt_annotations,
+            iou_thresholds,
+            [17, 18] if dogs else [17],
         )
         all_predictions.extend(new_predictions)
 
@@ -351,7 +430,7 @@ def predict_detr(model, processor, image_path: str, conf_threshold):
     return results
 
 
-def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = "test"):
+def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = "test", dogs: bool = False):
     if model_path == "rf-detr-m":
         model = RFDETRMedium()
     elif model_path == "rf-detr-s":
@@ -365,18 +444,7 @@ def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = 
     images_with_annotations = get_images(data_yaml, split)
     if len(images_with_annotations) == 0:
         print("No images to test.")
-        return type(
-            "obj",
-            (object,),
-            {
-                "results_dict": {
-                    "metrics/precision(B)": 0.0,
-                    "metrics/recall(B)": 0.0,
-                    "metrics/mAP50(B)": 0.0,
-                    "metrics/mAP50-95(B)": 0.0,
-                }
-            },
-        )()
+        return empty_result()
 
     # IoU thresholds for mAP calculation (0.5 to 0.95 in steps of 0.05)
     iou_thresholds = [0.5 + 0.05 * i for i in range(10)]
@@ -386,12 +454,12 @@ def test_rfdetr(model_path, data_yaml: str, conf_threshold: float, split: str = 
 
     # Process each image
     for img_idx, (img_path, gt_annotations) in enumerate(images_with_annotations):
-        if (img_idx + 1) % 50 == 0:
-            print(f"Processing image {img_idx + 1}/{len(images_with_annotations)}")
+        # if (img_idx + 1) % 50 == 0:
+        #     print(f"Processing image {img_idx + 1}/{len(images_with_annotations)}")
         total_ground_truths += len(gt_annotations)
         predictions = predict_rfdetr(model, img_path, conf_threshold)
         new_predictions = process_predictions(
-            predictions, gt_annotations, iou_thresholds
+            predictions, gt_annotations, iou_thresholds, [17, 18] if dogs else [17]
         )
         all_predictions.extend(new_predictions)
 
@@ -447,12 +515,12 @@ def predict_rfdetr(model, image_path: str, conf_threshold: float = 0.5):
     return predictions
 
 
-def process_predictions(predictions, gt_annotations, iou_thresholds):
+def process_predictions(predictions, gt_annotations, iou_thresholds, classes):
 
     res = []
     # Filter predictions for cat class (17) and dog class (18)
     cat_predictions = [
-        (conf, cls, box) for conf, cls, box in predictions if cls == 17 or cls == 18
+        (conf, cls, box) for conf, cls, box in predictions if cls in classes
     ]
 
     # Sort predictions by confidence (descending) for proper matching
